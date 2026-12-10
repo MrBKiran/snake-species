@@ -1,0 +1,187 @@
+# Snake species identifier
+
+Identify a snake's species from photos, with a "possibly venomous" warning.
+Design, datasets and milestones: [PLAN.md](PLAN.md).
+
+> **Not a medical tool.** After any snakebite, get emergency care whatever this software says.
+
+## Status
+
+| Milestone | State |
+|---|---|
+| M0 Setup | Done: virtual environment, dependencies, package, tests |
+| M1 Data | Done: training metadata from the Kaggle mirror, cleaned and split; species table with venom flags; country priors; a 200-photo local sample; an iNaturalist top-up for every species and a fresh test set (lists of photos); EDA notebook. All photos stay on Kaggle, where training runs |
+| M2 Baseline | Next. Needs the Kaggle setup below |
+
+## Setup (Windows PowerShell, from this folder)
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install --upgrade pip
+.\.venv\Scripts\python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+.\.venv\Scripts\python -m pip install -r requirements.txt
+.\.venv\Scripts\python -m pip install -e .
+.\.venv\Scripts\python -m pytest
+```
+
+## Getting the data
+
+The SnakeCLEF 2023 dataset covers 1,784 species. Its official server (`ptak.felk.cvut.cz`) did not respond in
+December 2026, so the data comes from a community copy on Kaggle,
+[raghvender/snakeclef2023hf](https://www.kaggle.com/datasets/raghvender/snakeclef2023hf). Its files can be
+downloaded one at a time **without a Kaggle account**.
+
+- **The mirror has:**
+  - the iNaturalist training metadata (154,301 photos of 85,843 observations);
+  - training photos at 240 px and 500 px;
+  - full-size validation and test photos.
+
+  That is 35 GB in 336,000 loose files.
+- **It lacks** the validation metadata, the HerpMapper extra photos and the full-size training photos.
+  The build therefore holds out its own validation split.
+- **Licence:** Kaggle lists it as unknown. The photos come from iNaturalist under each photographer's licence, many
+  of them non-commercial. Use them for coursework and research, and don't re-publish them.
+
+Steps:
+
+1. Download the training metadata (13.5 MB):
+   ```powershell
+   .\.venv\Scripts\python -m snakeid.data.download kaggle --get metadata
+   ```
+2. Download a photo sample for the notebook and for local tests: one 240 px photo each of 200 species, about
+   7 MB, about 5 minutes:
+   ```powershell
+   .\.venv\Scripts\python -m snakeid.data.download kaggle --sample 200
+   ```
+   Downloading all 154,301 photos this way would take days, at one request per photo. Training attaches the
+   whole mirror inside Kaggle instead.
+3. Build the processed tables:
+   ```powershell
+   .\.venv\Scripts\python -m snakeid.data.build
+   ```
+   The first run looks up each species on GBIF (about 3 minutes) and on iNaturalist for common names (about 30
+   minutes; skip with `--no-inat`). Answers are cached in `data/cache`.
+4. Choose the iNaturalist top-up and the fresh test set:
+   ```powershell
+   .\.venv\Scripts\python -m snakeid.data.topup
+   ```
+   It searches GBIF twice per species, at one search a second, so the first run takes about an hour. Answers
+   are cached in `data\cache\gbif_inat`, so an interrupted run resumes where it stopped. It only lists photos;
+   they are downloaded on Kaggle (step 4 of the Kaggle setup). Add `--limit 5` for a trial run that writes nothing.
+5. Explore the data:
+   ```powershell
+   .\.venv\Scripts\jupyter lab notebooks\01_eda.ipynb
+   ```
+   The notebook shows 12 of the sample photos. Clear its outputs before publishing this repository anywhere,
+   because the photo licences don't allow re-publishing.
+
+If the official server comes back, it serves the image archives and the official validation metadata:
+`download official --get metadata small`, then `extract --variant small`, then `build --images data\images\small`.
+With `--images`, the build also drops rows whose photo is missing, and `--verify-images` decodes every photo.
+
+### What the build produces (`data/processed/`)
+
+| File | Contents |
+|---|---|
+| `metadata.parquet` | One row per photo: `image_path`, `file`, `split` (train / val / calib), `obs_key`, `class_id`, `binomial_name`, `code` (country), `endemic` |
+| `species_info.csv` / `.json` | One row per species: names, family, `venomous`, `venom_basis`, photos and observations per split, top countries, and the same-species groups (`inat_group_size`, `canonical_class_id`, `inat_canonical`) |
+| `country_priors.npz` | Training observations per (country, species), for the app's country filter |
+| `build_report.json` | Rows dropped and why, how the splits were made, taxonomy match quality, where the venom flags came from |
+| `topup_train.parquet` | From `snakeid.data.topup`: one row per iNaturalist photo to add to training: `file`, `photo_id`, `class_id`, `code`, `licence`, `creator` (for attribution), `observed_on` |
+| `fresh_test.parquet` | The same for the fresh test set (split `test`) |
+| `topup_report.json` | Top-up counts, licences, skipped species, observations per species before and after |
+
+### Data decisions worth knowing
+
+- **Splits are per observation.** All photos of one snake stay in the same split, and every split is chosen by
+  hashing, so it comes out the same on every computer.
+  - `val`: 10 % of the observations of each species that has at least 5, with at least one per such species.
+    Species with fewer than 5 observations keep them all for training.
+  - `calib`: 3 % of what remains, taken only from species with at least 10 observations. It is held out to
+    calibrate confidence scores later.
+- **Country codes are read as text.** Otherwise pandas turns Namibia's code `NA` into a missing value.
+- **Taxonomy matches must be squamates.** Genus names are reused across the animal kingdom. The first build matched
+  one snake to a ground beetle and another to a moth, so GBIF answers outside Squamata are rejected. Families GBIF
+  can't give are taken from the species' iNaturalist ancestry; the `family_source` column says which.
+- **Some classes are the same species.** 62 SnakeCLEF classes form 30 groups that iNaturalist treats as one
+  species: old and new names (*Chionactis annulata* and *Sonora annulata*), two spellings (*Fowlea asperrimus* and
+  *F. asperrima*), or species iNaturalist has since merged (*Crotalus tortugensis* into *C. atrox*).
+  - `canonical_class_id` points each class to the one carrying iNaturalist's current name.
+  - New photos go only to that class. One group (*Argyrogena fasciolata* and *Lycodon anamallensis*) has no class
+    with iNaturalist's name, so it gets none.
+  - The plan merges each group into one class before training (M3).
+- **The top-up follows iNaturalist.**
+  - Each species is searched under the name iNaturalist uses today, through GBIF's copy of iNaturalist's
+    research-grade observations. Observations identified only to a subspecies are left out.
+  - Training photos were observed from 2023 to June 2025. SnakeCLEF stops in 2022, so none can be a SnakeCLEF photo.
+  - Test photos were observed from July 2025, after BioCLIP 2's training data was collected. If a newer model is
+    tried, move the test window past its data too (`TEST` in `topup.py`).
+  - Only Creative Commons photos are used: CC0, CC BY, CC BY-SA, CC BY-NC and CC BY-NC-SA. NoDerivatives licences
+    are left out. Most photos are non-commercial (BY-NC), so the trained model is for non-commercial use, and the
+    manifests keep each photo's creator for attribution.
+- **The venomous flags are provisional** unless the build report names an official list. The fallback rule flags:
+  - every front-fanged snake (Elapidae, Viperidae, Atractaspididae);
+  - the rear-fanged genera with recorded deaths (*Dispholidus*, *Thelotornis*, *Rhabdophis*).
+
+  The rule leans towards "venomous" on purpose. It must be checked against an authoritative list before anyone
+  relies on the app.
+
+## Kaggle setup (needed from M2 on)
+
+Training uses Kaggle's free GPUs, so it needs a Kaggle account. None of this is needed for M1.
+
+1. **Account and phone verification.** Sign up at kaggle.com, then verify your phone number in your account
+   settings. Kaggle requires that before a notebook can use a GPU or the internet.
+2. **Sign the command line in, once:**
+   ```powershell
+   .\.venv\Scripts\kaggle auth login
+   ```
+   This opens your browser. Alternatively, create a token at https://www.kaggle.com/settings/api ("Generate New
+   Token") and save it in `%USERPROFILE%\.kaggle\access_token`. Treat the token like a password.
+3. **Upload the code and the processed tables** as one private dataset, for example `snakeid-data`. On the
+   website, choose *Create → New Dataset* and drag in the `src` and `data\processed` folders. Alternatively, use
+   `kaggle datasets create` once signed in.
+4. **Fetch the iNaturalist photos once.** Start a notebook, add `snakeid-data` with *Add Input*, and turn the
+   internet on (no GPU needed). Then run:
+   ```python
+   ROOT = "/kaggle/input/snakeid-data"  # the Input panel shows the exact path
+   !PYTHONPATH={ROOT}/src python -m snakeid.data.fetch_photos {ROOT}/processed/topup_train.parquet /kaggle/working/topup_train
+   !PYTHONPATH={ROOT}/src python -m snakeid.data.fetch_photos {ROOT}/processed/fresh_test.parquet /kaggle/working/fresh_test
+   ```
+   - Photos are shrunk to 384 px and saved as JPEG.
+   - A rerun skips photos already fetched.
+   - `failed.csv` in each folder lists any photo that could not be fetched.
+
+   Save the notebook with *Save Version* so its output is kept. Training notebooks can then add that output with
+   *Add Input* instead of fetching the photos again. A saved output can hold at most 20 GB.
+5. **In a training notebook:**
+   - Add the mirror with *Add Input*: search for `snakeclef2023hf`.
+   - Add `snakeid-data` and the fetched photos the same way.
+   - In the settings, set the accelerator to a GPU and turn the internet on (to install `open_clip` and download
+     BioCLIP 2).
+
+   The photos are under `SnakeCLEF2023-train-medium_size/SnakeCLEF2023-medium_size/` (500 px) and
+   `SnakeCLEF2023-train-small_size/SnakeCLEF2023-small_size/` (240 px), followed by each row's `image_path`.
+   The notebook's Input panel shows where the mirror is mounted, usually `/kaggle/input/snakeclef2023hf/`.
+6. **GPU time is limited** per week and per session; Kaggle shows what's left. Training saves a checkpoint every
+   epoch so it can resume in a new session.
+
+## Layout
+
+```
+src/snakeid/
+  paths.py            data locations (override with the SNAKEID_DATA environment variable)
+  data/sources.py     where the data lives: official server, Kaggle mirror layout
+  data/download.py    Kaggle mirror files and photo samples; resumable official downloads
+  data/extract.py     safe archive extraction (official archives)
+  data/metadata.py    load, check and clean the metadata; image paths; splits
+  data/taxonomy.py    GBIF and iNaturalist lookups, cached
+  data/venom.py       venomous status (official list, or the provisional rule)
+  data/species.py     per-species table
+  data/priors.py      country priors
+  data/build.py       runs the whole data pipeline
+  data/topup.py       iNaturalist top-up and fresh test set: chooses the photos (through GBIF), cached
+  data/fetch_photos.py  downloads and shrinks the chosen photos (run on Kaggle)
+tests/                unit tests on a small fake dataset (no network)
+notebooks/01_eda.ipynb  exploratory analysis of the built data
+```

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "snakeid"
+version = "0.1.0"
+description = "Snake species identification from photos (SnakeCLEF 2023 data, BioCLIP backbone)."
+readme = "README.md"
+requires-python = ">=3.10"
+# Runtime dependencies are installed from requirements.txt (torch needs a special index URL).
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Data and model artefacts: large, never commit (the leading / keeps src/snakeid/data, the code, tracked)
+/data/
+/models/
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Secrets
+kaggle.json
+.env
