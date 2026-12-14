@@ -10,7 +10,7 @@ Design, datasets and milestones: [PLAN.md](PLAN.md).
 | Milestone | State |
 |---|---|
 | M0 Setup | Done: virtual environment, dependencies, package, tests |
-| M1 Data | Done: training metadata from the Kaggle mirror, cleaned and split; species table with venom flags; country priors; a 200-photo local sample; an iNaturalist top-up for every species and a fresh test set (lists of photos); EDA notebook. All photos stay on Kaggle, where training runs |
+| M1 Data | Done: training metadata from the Kaggle mirror, cleaned and split; species table with venom flags; country priors; a 200-photo local sample; an iNaturalist top-up for every species (235,262 photos) and a fresh test set (16,665 photos), as lists of photos; EDA notebook. All photos stay on Kaggle, where training runs |
 | M2 Baseline | Next. Needs the Kaggle setup below |
 
 ## Setup (Windows PowerShell, from this folder)
@@ -65,9 +65,11 @@ Steps:
    ```powershell
    .\.venv\Scripts\python -m snakeid.data.topup
    ```
-   It searches GBIF twice per species, at one search a second, so the first run takes about an hour. Answers
-   are cached in `data\cache\gbif_inat`, so an interrupted run resumes where it stopped. It only lists photos;
-   they are downloaded on Kaggle (step 4 of the Kaggle setup). Add `--limit 5` for a trial run that writes nothing.
+   It searches GBIF twice per species, starting at most one search every 1.5 seconds, so a first run takes an hour
+   and a half or more. Answers are cached in `data\cache\gbif_inat`, so an interrupted run resumes where it stopped.
+   GBIF sometimes refuses a search (429); the command retries the missing species in up to four passes. If any are
+   still missing it writes nothing and says so; run it again. It only lists photos; they are downloaded on Kaggle
+   (step 4 of the Kaggle setup). Add `--limit 5` for a trial run that writes nothing.
 5. Explore the data:
    ```powershell
    .\.venv\Scripts\jupyter lab notebooks\01_eda.ipynb
@@ -111,11 +113,16 @@ With `--images`, the build also drops rows whose photo is missing, and `--verify
     with iNaturalist's name, so it gets none.
   - The plan merges each group into one class before training (M3).
 - **The top-up follows iNaturalist.**
-  - Each species is searched under the name iNaturalist uses today, through GBIF's copy of iNaturalist's
-    research-grade observations. Observations identified only to a subspecies are left out.
-  - Training photos were observed from 2023 to June 2025. SnakeCLEF stops in 2022, so none can be a SnakeCLEF photo.
+  - Each species is searched under the name iNaturalist uses today and the names of its subspecies, through GBIF's
+    copy of iNaturalist's research-grade observations.
   - Test photos were observed from July 2025, after BioCLIP 2's training data was collected. If a newer model is
-    tried, move the test window past its data too (`TEST` in `topup.py`).
+    tried, move the test window past its data too (`RECENT` in `topup.py`).
+  - The test set takes a quarter of each species' observations from then, at most 10. A species with fewer than 4
+    gives none, so rare species keep what little there is for training.
+  - Training photos were observed from 2023 on. SnakeCLEF stops in 2022, so none can be a SnakeCLEF photo. The test
+    observations are left out, with any other the same observer made that day, which may show the same snake.
+  - As built in December 2026, the median species has 69 training observations instead of 23. 379 species still have
+    fewer than 20 (825 before): for many of them GBIF has little more to offer.
   - Only Creative Commons photos are used: CC0, CC BY, CC BY-SA, CC BY-NC and CC BY-NC-SA. NoDerivatives licences
     are left out. Most photos are non-commercial (BY-NC), so the trained model is for non-commercial use, and the
     manifests keep each photo's creator for attribution.
@@ -148,7 +155,8 @@ Training uses Kaggle's free GPUs, so it needs a Kaggle account. None of this is 
    !PYTHONPATH={ROOT}/src python -m snakeid.data.fetch_photos {ROOT}/processed/topup_train.parquet /kaggle/working/topup_train
    !PYTHONPATH={ROOT}/src python -m snakeid.data.fetch_photos {ROOT}/processed/fresh_test.parquet /kaggle/working/fresh_test
    ```
-   - Photos are shrunk to 384 px and saved as JPEG.
+   - Photos are shrunk to 384 px and saved as JPEG. The two lists hold about 252,000 photos, roughly 10.5 GB
+     (estimated from a sample of 12). Saving that many files as one notebook output has not been tried yet.
    - A rerun skips photos already fetched.
    - `failed.csv` in each folder lists any photo that could not be fetched.
 

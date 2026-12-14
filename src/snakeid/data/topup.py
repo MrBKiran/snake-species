@@ -4,18 +4,21 @@ SnakeCLEF 2023 stops in 2022, so iNaturalist observations made from 2023 on are 
 photos. They are found through GBIF, which republishes iNaturalist's research-grade observations with their country,
 date and Creative Commons licences. The photos themselves are on iNaturalist's open-data bucket on Amazon S3.
 
-Each species is searched under the name iNaturalist uses today, so the labels are iNaturalist's research-grade
-identifications. Observations identified only to a subspecies are not included.
+Each species is searched under the name iNaturalist uses today and the names of its subspecies, so the labels are
+iNaturalist's research-grade identifications.
 
-  train  observed 2023-01-01 to 2025-06-30. Up to 300 photos per species: the first photo of as many observations as
-         possible, spread over observers, then second photos and so on, at most 4 from one observation.
   test   observed from 2025-07-01, after BioCLIP 2's training data was collected, so the model cannot have seen
-         them. Up to 10 observations per species, with up to 3 photos each. Never used for training.
+         them. A quarter of each species' observations from that time, at most 10, with up to 3 photos each; a
+         species with fewer than 4 gives none. Never used for training.
+  train  observed from 2023-01-01 on, without the test observations or any other by the same observer on the same
+         day. Up to 300 photos per species: the first photo of as many observations as possible, spread over
+         observers, then second photos and so on, at most 4 from one observation.
 
   python -m snakeid.data.topup [--photos-per-species 300] [--test-observations 10] [--workers 3] [--limit N]
 
 GBIF's answers are cached in data/cache/gbif_inat/<window>/, one file per species: an interrupted run resumes, and a
-rerun with other limits only chooses again. Delete that folder to search again. Writes to data/processed:
+rerun with other limits only chooses again. Delete that folder to search again. Refused searches are retried in later
+passes; if any species is still missing, nothing is written and the run says so. Writes to data/processed:
   topup_train.parquet   one row per photo, split "train"
   fresh_test.parquet    one row per photo, split "test"
   topup_report.json     counts, licences and skipped species
@@ -46,9 +49,16 @@ from snakeid.paths import CACHE_DIR, PROCESSED_DIR
 GBIF_OCCURRENCE_URL = "https://api.gbif.org/v1/occurrence/search"
 INAT_DATASET_KEY = "50c9509d-22c7-4a22-a47d-8c48425ef4a7"  # "iNaturalist Research-grade Observations" on GBIF
 USER_AGENT = "snakeid/0.1 (snake species classifier; iNaturalist top-up)"
-# GBIF answered "429 Too Many Requests" to about ten small searches a second; one a second is polite.
-GBIF_INTERVAL_S = 1.0
-MAX_FAILURES_IN_A_ROW = 10  # then GBIF is refusing requests: stop, and let a later run pick up from the cache
+INAT_TAXA_URL = "https://api.inaturalist.org/v1/taxa"
+INAT_BATCH = 30  # taxa per request
+INAT_INTERVAL_S = 1.0  # iNaturalist asks for about one request a second
+# GBIF answered "429 Too Many Requests" to about ten searches a second, and still to one in ten at one a second.
+# A refused search gives up after about 12 s and the next pass retries it, so no worker sits out minutes of retries.
+GBIF_INTERVAL_S = 1.5
+GBIF_RETRIES = 3
+MAX_FAILURES_IN_A_ROW = 10  # then GBIF is refusing requests: stop, and let a later pass or run pick up from the cache
+PASSES = 4  # passes over the species still missing, with a pause between them
+PASS_PAUSE_S = 60
 PHOTO_HOST = "inaturalist-open-data.s3.amazonaws.com"
 PHOTO_PATH = re.compile(r"/photos/(\d+)/(?:original|large|medium|small)\.([A-Za-z]{3,4})")
 PHOTO_EXTENSIONS = ("jpg", "jpeg", "png")
@@ -62,7 +72,8 @@ MANIFEST_COLUMNS = (
 )
 
 PHOTOS_PER_SPECIES = 300
-TEST_OBSERVATIONS = 10
+TEST_OBSERVATIONS = 10  # per species at most
+TEST_SHARE = 4  # and at most one in this many of its recent observations: a rare species keeps the rest to learn from
 SALT = "snakeid-topup-v1"
 
 
@@ -74,8 +85,8 @@ class Window:
     max_photos_per_obs: int
 
 
-TRAIN = Window("train", "2023-01-01,2025-06-30", 300, 4)
-TEST = Window("test", "2025-07-01,*", 30, 3)
+TRAIN = Window("train", "2023-01-01,2025-06-30", 300, 4)  # training only
+RECENT = Window("recent", "2025-07-01,*", 300, 3)  # the test set comes from here; the rest is trained on too
 
 
 # ---------------------------------------------------------------------------------------- GBIF records
@@ -177,7 +188,7 @@ def select_train(photos: pd.DataFrame, budget: int, max_per_obs: int = TRAIN.max
     return pool.sort_values(["position", "rank"]).head(budget).drop(columns="rank")
 
 
-def select_test(photos: pd.DataFrame, n_observations: int, max_per_obs: int = TEST.max_photos_per_obs) -> pd.DataFrame:
+def select_test(photos: pd.DataFrame, n_observations: int, max_per_obs: int = RECENT.max_photos_per_obs) -> pd.DataFrame:
     """The first n_observations in observation_order, with up to max_per_obs photos each."""
     if photos.empty:
         return photos
@@ -201,11 +212,11 @@ def trim(answer: dict) -> dict:
     }
 
 
-def fetch_pool(session: requests.Session, name: str, window: Window) -> dict:
-    """iNaturalist's research-grade records of name observed in window, with photos, as GBIF lists them first."""
+def fetch_pool(session: requests.Session, names: list[str], window: Window) -> dict:
+    """iNaturalist's research-grade records under any of names observed in window, with photos, as GBIF lists them."""
     params = {
         "datasetKey": INAT_DATASET_KEY,
-        "verbatimScientificName": name,
+        "verbatimScientificName": names,  # repeated in the query: GBIF matches any of them
         "mediaType": "StillImage",
         "eventDate": window.event_date,
         "limit": window.page_size,
@@ -219,13 +230,64 @@ def pool_path(cache_dir: Path, window: Window, inat_id: object) -> Path:
     return Path(cache_dir) / "gbif_inat" / window.name / f"{int(inat_id)}.json"
 
 
-def make_gbif_session() -> requests.Session:
-    """A session that waits out rate limiting: it honours GBIF's Retry-After and backs off for about two minutes."""
+def cached_pool(path: Path, names: list[str]) -> dict | None:
+    """The cached answer at path, if it was searched under exactly these names."""
+    if not path.exists():
+        return None
+    pool = json.loads(path.read_text(encoding="utf-8"))
+    return pool if sorted(pool.get("names") or [pool.get("name")]) == sorted(names) else None
+
+
+def make_api_session() -> requests.Session:
+    """A session that retries a refused request a few times, honouring the server's Retry-After, then gives up."""
     session = requests.Session()
-    retry = Retry(total=6, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504), allowed_methods=("GET",))
+    retry = Retry(
+        total=GBIF_RETRIES, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504), allowed_methods=("GET",)
+    )
     session.mount("https://", HTTPAdapter(max_retries=retry))
     session.headers["User-Agent"] = USER_AGENT
     return session
+
+
+def subspecies_of(answer: dict) -> dict[int, list[str]]:
+    """{taxon id: names of its active subspecies} from iNaturalist's /v1/taxa/<ids> answer."""
+    return {
+        int(taxon["id"]): sorted(
+            child["name"]
+            for child in taxon.get("children") or []
+            if child.get("rank") == "subspecies" and child.get("is_active", True) and child.get("name")
+        )
+        for taxon in answer.get("results") or []
+    }
+
+
+def fetch_subspecies(
+    species: pd.DataFrame, cache_path: Path, session=None, interval_s: float = INAT_INTERVAL_S
+) -> dict[int, list[str]]:
+    """Subspecies names per iNaturalist taxon id, from the cache or from iNaturalist (30 taxa a request)."""
+    path = Path(cache_path)
+    cached = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    known = {int(taxon_id): names for taxon_id, names in cached.items()}
+    wanted = [int(i) for i in species["inat_id"]]
+    todo = [i for i in wanted if i not in known]
+    if todo:
+        print(f"asking iNaturalist for the subspecies of {len(todo)} species", flush=True)
+        session = session or make_api_session()
+        pacer = Pacer(interval_s)
+        for start in range(0, len(todo), INAT_BATCH):
+            batch = todo[start : start + INAT_BATCH]
+            pacer.wait()
+            response = session.get(
+                f"{INAT_TAXA_URL}/{','.join(map(str, batch))}", params={"per_page": INAT_BATCH}, timeout=60
+            )
+            response.raise_for_status()
+            found = subspecies_of(response.json())
+            known.update({i: found.get(i, []) for i in batch})
+            path.parent.mkdir(parents=True, exist_ok=True)
+            part = path.with_name(path.name + ".part")
+            part.write_text(json.dumps(known, ensure_ascii=False), encoding="utf-8")
+            part.replace(path)
+    return {i: known[i] for i in wanted}
 
 
 class Pacer:
@@ -254,21 +316,23 @@ def fetch_pools(
 ) -> dict[int, dict]:
     """GBIF's records for each species, keyed by iNaturalist taxon id: from the cache, or searched and cached.
 
+    A species is searched under its search_names (column, a list: its name and its subspecies), or else inat_name.
     Searches start at most once every interval_s seconds. Failed searches are reported and not cached, so running
     again retries them. After MAX_FAILURES_IN_A_ROW failures in a row the remaining searches are skipped.
     """
-    wanted = [(int(i), str(n)) for i, n in zip(species["inat_id"], species["inat_name"])]
-    todo = [(i, n) for i, n in wanted if not pool_path(cache_dir, window, i).exists()]
+    names = species["search_names"] if "search_names" in species.columns else [[str(n)] for n in species["inat_name"]]
+    wanted = [(int(i), list(n)) for i, n in zip(species["inat_id"], names)]
+    todo = [(i, n) for i, n in wanted if cached_pool(pool_path(cache_dir, window, i), n) is None]
     if todo:
         print(f"[{window.name}] searching {len(todo)} species ({len(wanted) - len(todo)} cached)", flush=True)
     local = threading.local()
     pacer = Pacer(interval_s)
 
-    def search(inat_id: int, name: str) -> None:
+    def search(inat_id: int, names: list[str]) -> None:
         if not hasattr(local, "session"):
-            local.session = make_gbif_session()
+            local.session = make_api_session()
         pacer.wait()
-        pool = fetch_pool(local.session, name, window) | {"name": name, "searched_on": date.today().isoformat()}
+        pool = fetch_pool(local.session, names, window) | {"names": names, "searched_on": date.today().isoformat()}
         path = pool_path(cache_dir, window, inat_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         part = path.with_name(path.name + ".part")
@@ -278,7 +342,7 @@ def fetch_pools(
     failures, in_a_row, done = [], 0, 0
     executor = ThreadPoolExecutor(max_workers=workers)
     try:
-        futures = {executor.submit(search, i, n): n for i, n in todo}
+        futures = {executor.submit(search, i, n): n[0] for i, n in todo}
         for done, future in enumerate(as_completed(futures), 1):
             try:
                 future.result()
@@ -300,11 +364,38 @@ def fetch_pools(
         print(f"[{window.name}] {len(failures)} searches failed and {skipped} were skipped; "
               f"run again to retry them", flush=True)
 
-    pools = {}
-    for inat_id, _ in wanted:
-        path = pool_path(cache_dir, window, inat_id)
-        if path.exists():
-            pools[inat_id] = json.loads(path.read_text(encoding="utf-8"))
+    found = ((inat_id, cached_pool(pool_path(cache_dir, window, inat_id), n)) for inat_id, n in wanted)
+    return {inat_id: pool for inat_id, pool in found if pool is not None}
+
+
+def missing_species(species: pd.DataFrame, pools: dict[int, dict]) -> list[str]:
+    """Names of the species that have no search result yet."""
+    return [str(n) for i, n in zip(species["inat_id"], species["inat_name"]) if int(i) not in pools]
+
+
+def complete_pools(
+    species: pd.DataFrame,
+    window: Window,
+    cache_dir: Path,
+    workers: int = 3,
+    passes: int = PASSES,
+    pause_s: float = PASS_PAUSE_S,
+    interval_s: float = GBIF_INTERVAL_S,
+    sleep=time.sleep,
+) -> dict[int, dict]:
+    """fetch_pools up to `passes` times: each pass searches only the species still missing, after a pause.
+
+    The result can still be incomplete; check it with missing_species.
+    """
+    pools = fetch_pools(species, window, cache_dir, workers, interval_s)
+    for number in range(2, passes + 1):
+        missing = missing_species(species, pools)
+        if not missing:
+            break
+        print(f"[{window.name}] {len(missing)} species still missing; pass {number} of {passes} in {pause_s:.0f} s",
+              flush=True)
+        sleep(pause_s)
+        pools = fetch_pools(species, window, cache_dir, workers, interval_s)
     return pools
 
 
@@ -333,10 +424,20 @@ def _manifest(parts: list[pd.DataFrame], split: str, source: str) -> pd.DataFram
     return frame[list(MANIFEST_COLUMNS)].reset_index(drop=True)
 
 
+def without_test(photos: pd.DataFrame, test: pd.DataFrame) -> pd.DataFrame:
+    """photos without the test observations, or any other by a test observer on that day (likely the same snake)."""
+    if photos.empty or test.empty:
+        return photos
+    held = set(test["observation_id"])
+    days = {(who, day) for who, day in zip(test["observer"], test["observed_on"]) if who and day}
+    same_day = [(who, day) in days for who, day in zip(photos["observer"], photos["observed_on"])]
+    return photos[~photos["observation_id"].isin(held) & ~pd.Series(same_day, index=photos.index)]
+
+
 def build_manifests(
     species: pd.DataFrame,
     train_pools: dict[int, dict],
-    test_pools: dict[int, dict],
+    recent_pools: dict[int, dict],
     photos_per_species: int = PHOTOS_PER_SPECIES,
     test_observations: int = TEST_OBSERVATIONS,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -345,14 +446,17 @@ def build_manifests(
     for row in eligible_species(species).itertuples(index=False):
         inat_id = int(row.inat_id)
         label = {"class_id": int(row.class_id), "binomial_name": row.binomial_name}
-        if train_pools.get(inat_id):
-            photos = pd.DataFrame(photo_rows(train_pools[inat_id]["results"]))
-            if not photos.empty:
-                train_parts.append(select_train(photos, photos_per_species).assign(**label))
-        if test_pools.get(inat_id):
-            photos = pd.DataFrame(photo_rows(test_pools[inat_id]["results"]))
-            if not photos.empty:
-                test_parts.append(select_test(photos, test_observations).assign(**label))
+        older, recent = (
+            pd.DataFrame(photo_rows((pools.get(inat_id) or {}).get("results") or []))
+            for pools in (train_pools, recent_pools)
+        )
+        quota = 0 if recent.empty else min(test_observations, recent["observation_id"].nunique() // TEST_SHARE)
+        test = select_test(recent, quota) if quota else recent.iloc[0:0]
+        if not test.empty:
+            test_parts.append(test.assign(**label))
+        photos = without_test(pd.concat([older, recent], ignore_index=True), test)
+        if not photos.empty:
+            train_parts.append(select_train(photos, photos_per_species).assign(**label))
     return _manifest(train_parts, "train", "inat_topup"), _manifest(test_parts, "test", "inat_fresh")
 
 
@@ -365,6 +469,7 @@ def summarize(
     train: pd.DataFrame,
     test: pd.DataFrame,
     train_pools: dict[int, dict],
+    recent_pools: dict[int, dict],
     photos_per_species: int,
     test_observations: int,
 ) -> dict:
@@ -385,11 +490,16 @@ def summarize(
     return {
         "made_on": date.today().isoformat(),
         "source": f"GBIF occurrence search, dataset {INAT_DATASET_KEY} (iNaturalist research-grade observations)",
-        "observed": {window.name: window.event_date for window in (TRAIN, TEST)},
+        "observed": {
+            "train": f"from {TRAIN.event_date.split(',')[0]}, without the test observations and others by the same "
+            "observer on the same day",
+            "test": RECENT.event_date,
+        },
         "limits": {
             "photos_per_species": photos_per_species,
             "test_observations_per_species": test_observations,
-            "records_searched_per_species": {window.name: window.page_size for window in (TRAIN, TEST)},
+            "test_share_of_recent_observations": f"at most 1 in {TEST_SHARE}",
+            "records_searched_per_species": {window.name: window.page_size for window in (TRAIN, RECENT)},
         },
         "species": {
             "total": len(species),
@@ -399,7 +509,9 @@ def summarize(
                 species.loc[species["inat_id"].notna() & ~species["inat_canonical"].astype(bool), "binomial_name"]
             ),
         },
-        "train_records_available": int(sum(pool.get("count") or 0 for pool in train_pools.values())),
+        "records_available": int(
+            sum(pool.get("count") or 0 for pools in (train_pools, recent_pools) for pool in pools.values())
+        ),
         "train": part(train),
         "test": part(test),
         "training_observations_per_species": {"snakeclef": _below(before), "with_topup": _below(after)},
@@ -410,12 +522,23 @@ def summarize(
     }
 
 
+def require_complete(species: pd.DataFrame, pools_by_window: dict[str, dict[int, dict]]) -> None:
+    """Stop before anything is written if a species has no search result: the outputs would be silently short."""
+    problems = []
+    for window_name, pools in pools_by_window.items():
+        missing = missing_species(species, pools)
+        if missing:
+            problems.append(f"{len(missing)} species in the {window_name} window (first: {', '.join(missing[:3])})")
+    if problems:
+        raise SystemExit(f"not written, searches are missing: {'; '.join(problems)}. Run again to fetch them.")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--photos-per-species", type=int, default=PHOTOS_PER_SPECIES)
     parser.add_argument("--test-observations", type=int, default=TEST_OBSERVATIONS)
     parser.add_argument(
-        "--workers", type=int, default=3, help="parallel GBIF searches, 1 to 6 (default 3); all share one start a second"
+        "--workers", type=int, default=3, help="parallel GBIF searches, 1 to 6 (default 3); they share one pace"
     )
     parser.add_argument("--limit", type=int, help="trial run: only the first N species, and nothing is written")
     args = parser.parse_args(argv)
@@ -429,13 +552,21 @@ def main(argv: list[str] | None = None) -> None:
     if args.limit:
         chosen = chosen.head(args.limit)
 
+    subspecies = fetch_subspecies(chosen, CACHE_DIR / "inat_subspecies.json")
+    chosen = chosen.assign(
+        search_names=[[str(n), *subspecies[int(i)]] for i, n in zip(chosen["inat_id"], chosen["inat_name"])]
+    )
+
     print(f"1/3 searching GBIF: {len(chosen)} species observed {TRAIN.event_date}", flush=True)
-    train_pools = fetch_pools(chosen, TRAIN, CACHE_DIR, args.workers)
-    print(f"2/3 searching GBIF: the same species observed {TEST.event_date}", flush=True)
-    test_pools = fetch_pools(chosen, TEST, CACHE_DIR, args.workers)
+    train_pools = complete_pools(chosen, TRAIN, CACHE_DIR, args.workers)
+    print(f"2/3 searching GBIF: the same species observed {RECENT.event_date}", flush=True)
+    recent_pools = complete_pools(chosen, RECENT, CACHE_DIR, args.workers)
+    require_complete(chosen, {TRAIN.name: train_pools, RECENT.name: recent_pools})
     print("3/3 choosing photos", flush=True)
-    train, test = build_manifests(chosen, train_pools, test_pools, args.photos_per_species, args.test_observations)
-    report = summarize(species, train, test, train_pools, args.photos_per_species, args.test_observations)
+    train, test = build_manifests(chosen, train_pools, recent_pools, args.photos_per_species, args.test_observations)
+    report = summarize(
+        species, train, test, train_pools, recent_pools, args.photos_per_species, args.test_observations
+    )
 
     if args.limit:
         print(json.dumps({key: report[key] for key in ("train", "test")}, indent=1))

@@ -64,8 +64,8 @@ The 2024 challenge reused it. I found no newer public SnakeCLEF training set.
 
 ### Secondary sources
 - **iNaturalist / GBIF research-grade observations** (Creative Commons photos without NoDerivatives: CC0, BY, BY-SA, BY-NC, BY-NC-SA), used for:
-  1. **topping up every species** (decided December 2026, after the first build showed a median of 27 training observations per species): up to 300 photos per species, observed from 2023 to June 2025;
-  2. a **fresh test set**, observed from July 2025, after SnakeCLEF and after BioCLIP 2's pretraining data was collected. This gives a leakage-free final score (see §7).
+  1. **topping up every species** (decided December 2026, after the first build showed a median of 27 SnakeCLEF observations per species, 23 of them left for training): up to 300 photos per species, observed from 2023 on. As built in December 2026: 235,262 photos of 177,014 observations; the median species went from 23 training observations to 69, species with fewer than 20 from 825 to 379, and venomous ones among those from 220 to 90;
+  2. a **fresh test set**, observed from July 2025, after SnakeCLEF and after BioCLIP 2's pretraining data was collected. This gives a leakage-free final score (see §7). It takes a quarter of each species' observations from that time, at most 10 (16,665 photos of 1,468 species). Its observations, and any other by the same observer on the same day, are kept out of training.
 
   SnakeCLEF stops in 2022, so the date windows keep the top-up apart from it. Species are searched under iNaturalist's current names, so the labels follow iNaturalist's taxonomy.
 - **Venomous status per species:** the challenge metric depends on venom status, so check the download for a venomous-status list. If there isn't one, compile it from the WHO Snakebite Information and Data Platform and The Reptile Database.
@@ -112,11 +112,12 @@ The gate [3] and the species head [4] share one encoder pass, so the gate adds n
 - The app works end to end from day one with this model.
 
 ### Stage 1: linear probe (cheap and strong)
-- Extract BioCLIP 2 embeddings once for every train and validation image on Kaggle (~1 GPU hour). That is 154k × 768 values, about 240 MB in fp16.
+- Extract BioCLIP 2 embeddings once for every train and validation image on Kaggle (~2–3 GPU hours). With the top-up that is about 390k × 768 values, about 600 MB in fp16.
 - Train a linear or small MLP head with **logit-adjusted cross-entropy** to handle the long tail. Start the head from the zero-shot text embeddings.
 - This step is light enough to run on the laptop CPU.
 
-### Stage 2: fine-tuning (the main model, ~8–15 Kaggle GPU hours, rough estimate)
+### Stage 2: fine-tuning (the main model, ~20–40 Kaggle GPU hours, rough estimate)
+- The top-up raises the training photos from about 135k to about 370k. At about 30 free GPU hours a week, a full run may take more than a week.
 - Unfreeze the last 6–8 transformer blocks plus the head, or use LoRA on all blocks.
 - Training setup: AdamW, layer-wise LR decay, cosine schedule with warmup, mixed precision, EMA weights, gradient checkpointing, a checkpoint every epoch, and resume across Kaggle sessions.
 - Data: the 500 px images, trained at 224 px (the model's native size). Try 336 px later if time allows, since fine scale patterns matter.
@@ -152,7 +153,7 @@ The gate [3] and the species head [4] share one encoder pass, so the gate adds n
 
 **Test sets:**
 - the validation split: 10 % of each species' training observations, because the official validation metadata is not on the mirror;
-- the fresh iNaturalist test set: up to 10 observations per species, observed from July 2025, never trained on;
+- the fresh iNaturalist test set: observed from July 2025 and never trained on, at most 10 observations per species; 9,643 observations of 1,468 species (a species with fewer than 4 recent observations has none);
 - optional regional test sets.
 
 **Metrics:**
@@ -220,7 +221,7 @@ D:\IMage CLass\
 | M0 | Setup | venv and dependencies (torch CPU, open_clip_torch, timm, onnxruntime, gradio, pandas, scikit-learn), git, a Kaggle account with phone verification for GPU and internet access | Laptop | ½ day |
 | M1 | Data | Training metadata from the Kaggle mirror, plus a local photo sample (the full photo set stays on Kaggle); cleaned metadata and splits; species and venom table; country priors; iNaturalist top-up and fresh test set (photo lists); EDA notebook | Laptop | 1–2 days |
 | M2 | Baseline + first app | Processed tables uploaded as a private Kaggle dataset; top-up and test photos fetched on Kaggle and saved as a dataset; zero-shot and linear-probe scores; **Gradio app running on the baseline model** | Kaggle + laptop | 1–2 days |
-| M3 | Fine-tune | Same-species classes merged; fine-tuned BioCLIP 2 checkpoint | Kaggle (~8–15 GPU h before the top-up; see Stage 2) | 3–5 days |
+| M3 | Fine-tune | Same-species classes merged; fine-tuned BioCLIP 2 checkpoint | Kaggle (~20–40 GPU h; see Stage 2) | 3–5 days |
 | M4 | Evaluate | Metrics report, ablations, error analysis, fresh-test-set score | Kaggle + laptop | 1–2 days |
 | M5 | Ship | ONNX INT8 model, latency check, finished app (Grad-CAM, references, disclaimer), README | Laptop | 2 days |
 | M6 | Optional | Distilled small model, Hugging Face Space, FastAPI, mobile export | — | — |

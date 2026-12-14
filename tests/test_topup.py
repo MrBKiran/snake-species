@@ -158,9 +158,9 @@ def test_fetch_pools_caches_answers_and_retries_only_failures(tmp_path, monkeypa
     species = pd.DataFrame({"inat_id": [1.0, 2.0], "inat_name": ["Naja naja", "Bad name"]})
     calls = []
 
-    def fake_fetch_pool(session, name, window):
-        calls.append(name)
-        if name == "Bad name":
+    def fake_fetch_pool(session, names, window):
+        calls.append(names)
+        if names[0] == "Bad name":
             raise requests.ConnectionError("down")
         return {"count": 1, "results": [_record(5, _media(50))]}
 
@@ -170,21 +170,101 @@ def test_fetch_pools_caches_answers_and_retries_only_failures(tmp_path, monkeypa
     assert pool_path(tmp_path, TRAIN, 1).exists() and not pool_path(tmp_path, TRAIN, 2).exists()
     calls.clear()
     fetch_pools(species, TRAIN, tmp_path, workers=1, interval_s=0)
-    assert calls == ["Bad name"]
+    assert calls == [["Bad name"]]
+
+    # a species that gained subspecies names is searched again; an unchanged answer is reused
+    calls.clear()
+    named = species.head(1).assign(search_names=[["Naja naja", "Naja naja naja"]])
+    fetch_pools(named, TRAIN, tmp_path, workers=1, interval_s=0)
+    fetch_pools(named, TRAIN, tmp_path, workers=1, interval_s=0)
+    assert calls == [["Naja naja", "Naja naja naja"]]
+
+
+class FakeTaxa:
+    """Stands in for a session asking iNaturalist about taxa."""
+
+    def __init__(self):
+        self.urls = []
+
+    def get(self, url, params=None, timeout=None):
+        self.urls.append(url)
+        ids = [int(i) for i in url.rsplit("/", 1)[-1].split(",")]
+        children = [
+            {"name": "B c", "rank": "subspecies", "is_active": True},
+            {"name": "B a", "rank": "subspecies", "is_active": True},
+            {"name": "B old", "rank": "subspecies", "is_active": False},
+            {"name": "B var", "rank": "variety", "is_active": True},
+        ]
+        results = [{"id": i, "children": children if i == 1 else []} for i in ids if i != 3]
+
+        class Answer:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"results": results}
+
+        return Answer()
+
+
+def test_fetch_subspecies_keeps_active_subspecies_and_caches(tmp_path):
+    species = pd.DataFrame({"inat_id": [float(i) for i in range(1, 41)]})
+    session, cache = FakeTaxa(), tmp_path / "subspecies.json"
+    found = topup.fetch_subspecies(species, cache, session=session, interval_s=0)
+    assert found[1] == ["B a", "B c"] and found[2] == [] and found[3] == []  # taxon 3 was not returned
+    assert len(session.urls) == 2  # 40 taxa, 30 per request
+    assert topup.fetch_subspecies(species, cache, session=session, interval_s=0) == found
+    assert len(session.urls) == 2  # everything came from the cache
 
 
 def test_fetch_pools_stops_when_gbif_keeps_refusing(tmp_path, monkeypatch):
     species = pd.DataFrame({"inat_id": [float(i) for i in range(1, 41)], "inat_name": [f"Name {i}" for i in range(40)]})
     calls = []
 
-    def refused(session, name, window):
-        calls.append(name)
+    def refused(session, names, window):
+        calls.append(names)
         raise requests.HTTPError("429 Too Many Requests")
 
     monkeypatch.setattr(topup, "fetch_pool", refused)
     # a short pace keeps the worker from racing ahead of the loop that counts the failures
     assert fetch_pools(species, TRAIN, tmp_path, workers=1, interval_s=0.02) == {}
     assert topup.MAX_FAILURES_IN_A_ROW <= len(calls) <= topup.MAX_FAILURES_IN_A_ROW + 3  # the rest are skipped
+
+
+def test_complete_pools_retries_only_what_is_missing(tmp_path, monkeypatch):
+    species = pd.DataFrame({"inat_id": [1.0, 2.0], "inat_name": ["Good name", "Flaky name"]})
+    calls, pauses = [], []
+
+    def flaky(session, names, window):
+        name = names[0]
+        calls.append(name)
+        if name == "Flaky name" and calls.count(name) == 1:
+            raise requests.HTTPError("429 Too Many Requests")
+        return {"count": 0, "results": []}
+
+    monkeypatch.setattr(topup, "fetch_pool", flaky)
+    pools = topup.complete_pools(species, TRAIN, tmp_path, workers=1, passes=3, pause_s=5, interval_s=0,
+                                 sleep=pauses.append)
+    assert sorted(pools) == [1, 2]
+    assert calls.count("Good name") == 1 and calls.count("Flaky name") == 2
+    assert pauses == [5]  # one pause before the second pass, none once everything is there
+
+
+def test_complete_pools_gives_up_and_nothing_is_written_with_gaps(tmp_path, monkeypatch):
+    species = pd.DataFrame({"inat_id": [1.0], "inat_name": ["Bad name"]})
+    calls = []
+
+    def refused(session, names, window):
+        calls.append(names)
+        raise requests.HTTPError("429 Too Many Requests")
+
+    monkeypatch.setattr(topup, "fetch_pool", refused)
+    pools = topup.complete_pools(species, TRAIN, tmp_path, workers=1, passes=3, pause_s=0, interval_s=0,
+                                 sleep=lambda s: None)
+    assert pools == {} and len(calls) == 3
+    with pytest.raises(SystemExit, match="1 species in the train window.*Bad name"):
+        topup.require_complete(species, {"train": pools})
+    topup.require_complete(species, {"train": {1: {}}})  # complete: no error
 
 
 def test_pacer_spaces_out_request_starts():
@@ -216,14 +296,61 @@ def test_build_manifests_labels_photos_and_skips_other_names():
         7: {"results": [_record(1, _media(10), _media(11)), _record(2, _media(20), observer="bob")]},
         8: {"results": []},
     }
-    test_pools = {7: {"results": [_record(3, _media(30), date="2025-08-01")]}}
-    train, test = build_manifests(species, train_pools, test_pools, photos_per_species=2, test_observations=5)
+    recent_pools = {
+        7: {"results": [_record(o, _media(o * 10), observer=f"c{o}", date="2025-08-01") for o in (3, 4, 5, 6)]}
+    }
+    train, test = build_manifests(species, train_pools, recent_pools, photos_per_species=5, test_observations=5)
     assert list(train.columns) == list(topup.MANIFEST_COLUMNS)
     assert set(train["class_id"]) == {0}  # the old name (class 1) gets nothing
-    assert sorted(train["photo_id"]) == [10, 20]  # first photos before second photos
+    assert len(test) == 1 and set(test["split"]) == {"test"}
+    # the five other observations give their first photo; no second photo (11) is needed
+    assert set(train["photo_id"]) == {10, 20, 30, 40, 50, 60} - set(test["photo_id"])
     assert train["file"].str.match(r"^Sonora_annulata/\d+\.jpg$").all()
     assert set(train["split"]) == {"train"} and train["obs_key"].str.startswith("inat_topup:").all()
-    assert test["photo_id"].tolist() == [30] and set(test["split"]) == {"test"}
+
+
+def test_the_test_set_takes_at_most_a_quarter_of_recent_observations():
+    species = pd.DataFrame(
+        {
+            "class_id": [0, 1],
+            "binomial_name": ["Naja naja", "Naja kaouthia"],
+            "inat_id": [8.0, 9.0],
+            "inat_canonical": [True, True],
+        }
+    )
+
+    def recent(first, how_many):
+        ids = range(first, first + how_many)
+        return {"results": [_record(o, _media(o * 10), observer=f"p{o}", date="2025-08-01") for o in ids]}
+
+    pools = {8: recent(1, 8), 9: recent(100, 3)}
+    train, test = build_manifests(species, {}, pools, photos_per_species=50, test_observations=10)
+    assert test.groupby("class_id")["observation_id"].nunique().to_dict() == {0: 2}  # a quarter of 8, none of 3
+    assert train.groupby("class_id")["observation_id"].nunique().to_dict() == {0: 6, 1: 3}
+
+
+def test_recent_observations_not_in_the_test_set_are_trained_on():
+    species = pd.DataFrame(
+        {"class_id": [0], "binomial_name": ["Naja naja"], "inat_id": [8.0], "inat_canonical": [True]}
+    )
+    train_pools = {8: {"results": [_record(1, _media(10))]}}
+    recent_pools = {
+        8: {
+            "results": [
+                _record(3, _media(30), observer="cat", date="2025-08-01"),
+                _record(4, _media(40), observer="cat", date="2025-08-01"),
+                _record(5, _media(50), observer="dee", date="2025-09-01"),
+                _record(6, _media(60), observer="dee", date="2025-09-01"),
+            ]
+        }
+    }
+    train, test = build_manifests(species, train_pools, recent_pools, photos_per_species=10, test_observations=1)
+    held = int(test["observation_id"].iloc[0])
+    same_day = {3: 4, 4: 3, 5: 6, 6: 5}[held]
+    trained = set(train["observation_id"].astype(int))
+    assert test["observation_id"].nunique() == 1
+    assert held not in trained and same_day not in trained  # the same observer's same-day record is left out too
+    assert trained == {1, 3, 4, 5, 6} - {held, same_day}
 
 
 # ------------------------------------------------------------------------------------------ fetching photos
