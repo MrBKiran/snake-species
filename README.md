@@ -10,8 +10,37 @@ Design, datasets and milestones: [PLAN.md](PLAN.md).
 | Milestone | State |
 |---|---|
 | M0 Setup | Done: virtual environment, dependencies, package, tests |
-| M1 Data | Done: training metadata from the Kaggle mirror, cleaned and split; species table with venom flags; country priors; a 200-photo local sample; an iNaturalist top-up for every species (235,262 photos) and a fresh test set (16,665 photos), as lists of photos; EDA notebook. All photos stay on Kaggle, where training runs |
-| M2 Baseline | Next. Needs the Kaggle setup below |
+| M1 Data | Done: training metadata from the Kaggle mirror, cleaned and split; species table with venom flags; country priors; a small local photo sample; an iNaturalist top-up for every species (235,262 photos) and a fresh test set (16,665 photos), as lists of photos; EDA notebook. The full photo set stays on Kaggle, where training runs |
+| M2 Baseline + app | In progress: the app runs locally on the zero-shot baseline, scored on 500 test photos (below). The full zero-shot scores and the linear probe have not been run yet (they need the Kaggle setup below) |
+
+## Baseline results so far
+
+Zero-shot BioCLIP 2, nothing trained, on 500 photos drawn at random from the fresh test set (December 2026). Each is
+one photo of a different snake, observed from July 2025; together they cover 406 species.
+
+| | Country unknown | Country given |
+|---|---|---|
+| Right species first | 38 % | 56 % |
+| Right species in the top 5 | 63 % | 84 % |
+| Macro-F1 | 0.34 | 0.52 |
+| Venomous snake named first as a harmless species | 19 % | 13 % |
+| **Venomous snake with no warning** | 12.5 % | **7 %** (10 of 144) |
+| Harmless snake with a warning | 14 % | 18 % |
+
+- **Not safe to rely on:** even with the country, 1 venomous snake in 14 got no warning.
+- With 500 photos, the accuracy figures are good to about ±4 points.
+- The test set takes at most 10 observations per species, so rare species weigh far more here than among the
+  snakes people actually photograph.
+- "Country given" is the country recorded on iNaturalist. The venom flags are still provisional.
+
+To repeat it (about half an hour on a laptop CPU):
+
+```powershell
+.\.venv\Scripts\python -c "import pandas as pd; d = pd.read_parquet('data/processed/fresh_test.parquet'); d.sort_values(['obs_key','position']).drop_duplicates('obs_key').sample(500, random_state=0).to_parquet('data/processed/fresh_test_500.parquet', index=False)"
+.\.venv\Scripts\python -m snakeid.data.fetch_photos data\processed\fresh_test_500.parquet data\images\fresh_test_500
+.\.venv\Scripts\python -m snakeid.embed --manifest data\processed\fresh_test_500.parquet --images data\images\fresh_test_500 --out data\reports\emb_fresh500
+.\.venv\Scripts\python -m snakeid.baseline evaluate --embeddings data\reports\emb_fresh500 --manifest data\processed\fresh_test_500.parquet
+```
 
 ## Setup (Windows PowerShell, from this folder)
 
@@ -23,6 +52,33 @@ python -m venv .venv
 .\.venv\Scripts\python -m pip install -e .
 .\.venv\Scripts\python -m pytest
 ```
+
+## Running the app
+
+The app needs the processed tables (see *Getting the data*) and BioCLIP 2's weights.
+
+1. Download the model once (1.7 GB, MIT licence) into `models/`:
+   ```powershell
+   .\.venv\Scripts\hf download imageomics/bioclip-2 open_clip_model.safetensors open_clip_config.json tokenizer.json tokenizer_config.json vocab.json merges.txt special_tokens_map.json --local-dir models\bioclip-2
+   ```
+2. Start it, then open http://127.0.0.1:7860:
+   ```powershell
+   .\.venv\Scripts\python app\app.py
+   ```
+
+It runs on this computer and sends no photo anywhere. The first start computes a text embedding for every species,
+which takes several minutes on a laptop CPU; later starts take about half a minute, and a photo a few seconds.
+
+How it decides:
+
+- **Zero-shot:** each species is described by its lineage and common name, and a photo is matched against those
+  texts. Nothing has been trained yet. A trained head saved as `models/linear_head.npz` takes over if present.
+- **Several photos** of one snake are averaged.
+- **Country** (optional) weighs species by how often SnakeCLEF recorded them there.
+- **Venom warning** when the probability of a venomous species passes 2/7. Choosing a country can add a warning but
+  never removes one.
+
+It always names a snake, even for a photo without one, and its percentages are not calibrated.
 
 ## Getting the data
 
@@ -148,31 +204,19 @@ Training uses Kaggle's free GPUs, so it needs a Kaggle account. None of this is 
 3. **Upload the code and the processed tables** as one private dataset, for example `snakeid-data`. On the
    website, choose *Create → New Dataset* and drag in the `src` and `data\processed` folders. Alternatively, use
    `kaggle datasets create` once signed in.
-4. **Fetch the iNaturalist photos once.** Start a notebook, add `snakeid-data` with *Add Input*, and turn the
-   internet on (no GPU needed). Then run:
-   ```python
-   ROOT = "/kaggle/input/snakeid-data"  # the Input panel shows the exact path
-   !PYTHONPATH={ROOT}/src python -m snakeid.data.fetch_photos {ROOT}/processed/topup_train.parquet /kaggle/working/topup_train
-   !PYTHONPATH={ROOT}/src python -m snakeid.data.fetch_photos {ROOT}/processed/fresh_test.parquet /kaggle/working/fresh_test
-   ```
-   - Photos are shrunk to 384 px and saved as JPEG. The two lists hold about 252,000 photos, roughly 10.5 GB
-     (estimated from a sample of 12). Saving that many files as one notebook output has not been tried yet.
-   - A rerun skips photos already fetched.
-   - `failed.csv` in each folder lists any photo that could not be fetched.
+4. **Run the M2 baselines.** Import `notebooks/02_kaggle_baseline.ipynb` as a Kaggle notebook, add `snakeid-data`
+   and `snakeclef2023hf` with *Add Input*, set a GPU accelerator, turn the internet on and run all cells. It:
+   - fetches the top-up and test photos (about 252,000, roughly 10.5 GB, estimated from a sample) into
+     `/kaggle/temp`, which is not saved;
+   - embeds every photo once with BioCLIP 2;
+   - scores the zero-shot baseline, trains the linear head and scores it, on the validation split and the fresh
+     test set.
 
-   Save the notebook with *Save Version* so its output is kept. Training notebooks can then add that output with
-   *Add Input* instead of fetching the photos again. A saved output can hold at most 20 GB.
-5. **In a training notebook:**
-   - Add the mirror with *Add Input*: search for `snakeclef2023hf`.
-   - Add `snakeid-data` and the fetched photos the same way.
-   - In the settings, set the accelerator to a GPU and turn the internet on (to install `open_clip` and download
-     BioCLIP 2).
-
-   The photos are under `SnakeCLEF2023-train-medium_size/SnakeCLEF2023-medium_size/` (500 px) and
-   `SnakeCLEF2023-train-small_size/SnakeCLEF2023-small_size/` (240 px), followed by each row's `image_path`.
-   The notebook's Input panel shows where the mirror is mounted, usually `/kaggle/input/snakeclef2023hf/`.
-6. **GPU time is limited** per week and per session; Kaggle shows what's left. Training saves a checkpoint every
-   epoch so it can resume in a new session.
+   Save it with *Save Version*, then download `linear_head.npz` into `models/` so the app uses it. The notebook has
+   not been run on Kaggle yet. I expect one to two GPU hours, which is also untested.
+5. **For fine-tuning (M3)** the photos themselves must be kept between sessions. The 20 GB output limit is enough,
+   but saving 252,000 loose files may not work; pack them into archives if it fails.
+6. **GPU time is limited** per week and per session; Kaggle shows what's left.
 
 ## Layout
 
@@ -190,6 +234,15 @@ src/snakeid/
   data/build.py       runs the whole data pipeline
   data/topup.py       iNaturalist top-up and fresh test set: chooses the photos (through GBIF), cached
   data/fetch_photos.py  downloads and shrinks the chosen photos (run on Kaggle)
-tests/                unit tests on a small fake dataset (no network)
+  labels.py           the predicted species: same-species classes merged, their text prompts
+  bioclip.py          BioCLIP 2, loaded from models/
+  predictor.py        probabilities, country prior, venom warning
+  render.py           the app's result panel
+  embed.py            embeds a list of photos, resumable
+  baseline.py         zero-shot and linear-probe scores
+  metrics.py          accuracy, macro-F1, venom mistakes
+app/app.py            the web app
+tests/                unit tests on small made-up data (no network, no model)
 notebooks/01_eda.ipynb  exploratory analysis of the built data
+notebooks/02_kaggle_baseline.ipynb  the M2 baselines, for a Kaggle GPU
 ```

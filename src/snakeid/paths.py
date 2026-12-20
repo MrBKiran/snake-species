@@ -15,3 +15,4 @@ RAW_DIR = DATA_DIR / "raw"  # downloaded CSVs and archives, as published
 IMAGES_DIR = DATA_DIR / "images"  # extracted photos, one folder per size variant (small, medium)
 PROCESSED_DIR = DATA_DIR / "processed"  # cleaned metadata, species table, country priors
 CACHE_DIR = DATA_DIR / "cache"  # answers from the GBIF and iNaturalist APIs
+MODELS_DIR = Path(os.environ.get("SNAKEID_MODELS", PROJECT_ROOT / "models"))  # downloaded and trained weights
