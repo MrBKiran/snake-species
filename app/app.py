@@ -65,8 +65,11 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=7860)
     args = parser.parse_args(argv)
-    print("loading the model ...", flush=True)
-    predictor = load_predictor(PROCESSED_DIR, MODELS_DIR / "bioclip-2", head_path=MODELS_DIR / "linear_head.npz")
+    import torch
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"loading the model on {device} ...", flush=True)
+    predictor = load_predictor(PROCESSED_DIR, MODELS_DIR / "bioclip-2", device, MODELS_DIR / "linear_head.npz")
     build_ui(predictor).launch(server_name="127.0.0.1", server_port=args.port, max_file_size="20mb")
 
 
