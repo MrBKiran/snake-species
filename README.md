@@ -62,7 +62,10 @@ With an NVIDIA GPU, install torch from `https://download.pytorch.org/whl/cu130` 
 
 ## Running the app
 
-The app needs the processed tables (see *Getting the data*) and BioCLIP 2's weights.
+Online: <https://huggingface.co/spaces/Basavkiran/snake-species> (there, photos are processed on Hugging Face's
+servers). To update it, sign in with `.\.venv\Scripts\hf auth login` and run `.\.venv\Scripts\python space\deploy.py`.
+
+To run it on this computer, it needs the processed tables (see *Getting the data*) and BioCLIP 2's weights.
 
 1. Download the model once (1.7 GB, MIT licence) into `models/`:
    ```powershell
