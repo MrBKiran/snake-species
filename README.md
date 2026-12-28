@@ -25,14 +25,16 @@ from SnakeCLEF and 235,237 iNaturalist top-up photos.
 | Right species in the top 5 | 67 % | 85 % | 85 % | 93 % |
 | Macro-F1 | 0.29 | 0.47 | 0.58 | 0.69 |
 | Venomous snake named first as a harmless species | 15 % | 10 % | 10 % | 7 % |
-| **Venomous snake with no warning** | 8 % | 3 % | 6 % | **3 %** (82 of 2,868) |
-| Harmless snake with a warning | 16 % | 19 % | 8 % | 9 % |
+| **Venomous snake with no warning** | 0.7 % | 0.2 % | 1.6 % | **0.5 %** (15 of 2,868) |
+| Harmless snake with a warning | 52 % | 54 % | 21 % | 22 % |
 
-- **Not safe to rely on:** even with the country, 1 venomous snake in 35 got no warning (1 in 15 without it).
+- **Not safe to rely on:** even with the country, 1 venomous snake in 190 got no warning (1 in 60 without it).
+- **False alarms are the price:** the app warns when P(venomous) passes 5 %, so more than 1 harmless snake in 5 gets
+  a warning.
 - The accuracy figures are good to about ±1 point.
 - Adding the SnakeCLEF photos to the iNaturalist ones (57 % more) raised these figures by about 1 point at most.
 - On the SnakeCLEF validation split (8,565 snakes, country given) the head puts the right species first 80 % of the
-  time, and 3 % of venomous snakes get no warning.
+  time.
 - Training and test photos both come from iNaturalist and share no observation. Other photos may score lower.
 - The test set takes at most 10 observations per species, so rare species weigh far more here than among the
   snakes people actually photograph.
@@ -90,7 +92,7 @@ How it decides:
   texts. A trained head saved as `models/linear_head.npz` takes over if present.
 - **Several photos** of one snake are averaged.
 - **Country** (optional) weighs species by how often SnakeCLEF recorded them there.
-- **Venom warning** when the probability of a venomous species passes 2/7. Choosing a country can add a warning but
+- **Venom warning** when the probability of a venomous species passes 5 %. Choosing a country can add a warning but
   never removes one.
 
 It always names a snake, even for a photo without one, and its percentages are not calibrated.

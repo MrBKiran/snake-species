@@ -16,9 +16,10 @@ import numpy as np
 from snakeid.data.priors import country_prior, load_priors
 from snakeid.labels import ClassTable, prompts
 
-# Calling a venomous snake harmless is counted as 5 to 2 worse than the reverse (the SnakeCLEF cost), so flagging is
-# cheaper on average once P(venomous) passes 2/7.
-VENOM_THRESHOLD = 2 / 7
+# A missed venomous snake costs far more than a false alarm, so warn early: well below the 2/7 that the SnakeCLEF
+# costs would give. On the fresh test set, country given, 5 % misses 0.5 % of venomous snakes and warns for 22 % of
+# harmless ones (2/7 missed 2.9 % and warned for 9 %).
+VENOM_THRESHOLD = 0.05
 UNSURE_BELOW = 0.5  # provisional: below this the app says it is not sure
 PRIOR_ALPHA = 0.1  # smoothing of the country counts
 
