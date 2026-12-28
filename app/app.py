@@ -20,9 +20,19 @@ from PIL import Image
 import snakeid
 from snakeid.paths import MODELS_DIR, PROCESSED_DIR
 from snakeid.predictor import Predictor, load_predictor
-from snakeid.render import message_html, result_html
+from snakeid.render import loading_html, message_html, result_html
 
 COUNTRIES = Path(snakeid.__file__).with_name("countries.json")
+LOOK = {  # passed to launch(), here and in space/space.py
+    "theme": gr.themes.Base(font=[gr.themes.GoogleFont("Atkinson Hyperlegible"), "system-ui", "sans-serif"]),
+    "css_paths": Path(__file__).with_name("style.css"),
+    "head": '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@700&display=swap">',
+    "footer_links": [],
+}
+MASTHEAD = (
+    '<header class="masthead"><h1>Which snake is this?</h1>'
+    "<p>Add photos of one snake, taken from a safe distance. Never pick it up for a better shot.</p></header>"
+)
 
 
 def country_choices(codes) -> list[tuple[str, str]]:
@@ -48,16 +58,18 @@ def identify(predictor: Predictor, files: list[str] | None, snapshot: str | None
 
 def build_ui(predictor: Predictor) -> gr.Blocks:
     with gr.Blocks(title="Snake species identifier") as demo:
-        gr.Markdown("# Snake species identifier\nAdd one or more photos of **the same snake**. Stay well away from it.")
+        gr.HTML(MASTHEAD)
         with gr.Row():
             with gr.Column():
                 files = gr.File(label="Photos", file_count="multiple", file_types=["image"], type="filepath")
                 snapshot = gr.Image(label="Or take one with the webcam", sources=["webcam"], type="filepath")
                 country = gr.Dropdown(country_choices(predictor.log_priors), value="", label="Country")
-                button = gr.Button("Identify", variant="primary")
+                button = gr.Button("Identify", variant="primary", elem_id="identify")
             with gr.Column():
                 result = gr.HTML(message_html("The result appears here."))
-        button.click(lambda f, s, c: identify(predictor, f, s, c), [files, snapshot, country], result)
+        button.click(loading_html, None, result, show_progress="hidden").then(
+            lambda f, s, c: identify(predictor, f, s, c), [files, snapshot, country], result, show_progress="hidden"
+        )
     return demo
 
 
@@ -70,7 +82,7 @@ def main(argv: list[str] | None = None) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"loading the model on {device} ...", flush=True)
     predictor = load_predictor(PROCESSED_DIR, MODELS_DIR / "bioclip-2", device, MODELS_DIR / "linear_head.npz")
-    build_ui(predictor).launch(server_name="127.0.0.1", server_port=args.port, max_file_size="20mb")
+    build_ui(predictor).launch(server_name="127.0.0.1", server_port=args.port, max_file_size="20mb", **LOOK)
 
 
 if __name__ == "__main__":

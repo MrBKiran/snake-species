@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def files() -> dict[str, Path]:
     """{path in the Space: local file}. An explicit list, so no photo, cache or secret is ever uploaded."""
-    same = ["space/space.py", "app/app.py", "src/snakeid/countries.json", "data/processed/species_info.csv",
+    same = ["space/space.py", "app/app.py", "app/style.css", "src/snakeid/countries.json", "data/processed/species_info.csv",
             "data/processed/country_priors.npz", "models/linear_head.npz"]
     same += [p.relative_to(ROOT).as_posix() for p in (ROOT / "src" / "snakeid").rglob("*.py")]
     chosen = {name: ROOT / name for name in same}

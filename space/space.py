@@ -21,4 +21,4 @@ head = MODELS_DIR / "linear_head.npz"
 assert head.is_file(), "the trained head was not uploaded"
 predictor = load_predictor(PROCESSED_DIR, MODELS_DIR / "bioclip-2", "cuda", head)
 predictor.encoder.encode_images = spaces.GPU(predictor.encoder.encode_images)  # a GPU is lent per photo only
-ui.build_ui(predictor).launch(max_file_size="20mb")
+ui.build_ui(predictor).launch(max_file_size="20mb", **ui.LOOK)
