@@ -55,6 +55,7 @@ INAT_INTERVAL_S = 1.0  # iNaturalist asks for about one request a second
 # GBIF answered "429 Too Many Requests" to about ten searches a second, and still to one in ten at one a second.
 # A refused search gives up after about 12 s and the next pass retries it, so no worker sits out minutes of retries.
 GBIF_INTERVAL_S = 1.5
+GBIF_PAGE = 300
 GBIF_RETRIES = 3
 MAX_FAILURES_IN_A_ROW = 10  # then GBIF is refusing requests: stop, and let a later pass or run pick up from the cache
 PASSES = 4  # passes over the species still missing, with a pause between them
@@ -219,11 +220,17 @@ def fetch_pool(session: requests.Session, names: list[str], window: Window) -> d
         "verbatimScientificName": names,  # repeated in the query: GBIF matches any of them
         "mediaType": "StillImage",
         "eventDate": window.event_date,
-        "limit": window.page_size,
     }
-    response = session.get(GBIF_OCCURRENCE_URL, params=params, timeout=90)
-    response.raise_for_status()
-    return trim(response.json())
+    results: list[dict] = []
+    while True:  # GBIF gives at most GBIF_PAGE records a request
+        page = {"limit": min(GBIF_PAGE, window.page_size - len(results)), "offset": len(results)}
+        response = session.get(GBIF_OCCURRENCE_URL, params=params | page, timeout=90)
+        response.raise_for_status()
+        answer = response.json()
+        results += answer.get("results") or []
+        if len(results) >= window.page_size or answer.get("endOfRecords", True):
+            return trim(answer | {"results": results})
+        time.sleep(GBIF_INTERVAL_S)
 
 
 def pool_path(cache_dir: Path, window: Window, inat_id: object) -> Path:

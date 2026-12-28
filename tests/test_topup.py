@@ -5,7 +5,7 @@ import pytest
 import requests
 from PIL import Image
 
-from snakeid.data import topup
+from snakeid.data import more, topup
 from snakeid.data.fetch_photos import fetch_all, photo_url, save_photo
 from snakeid.data.topup import (
     TRAIN,
@@ -386,6 +386,42 @@ class FakeSession:
     def get(self, url, timeout=None, stream=False):
         self.urls.append(url)
         return self.routes[url]
+
+
+def test_extra_photos_leaves_out_what_is_already_used_or_tested():
+    def row(obs, photo, observer, day):
+        return {"observation_id": obs, "photo_id": photo, "observer": observer, "observed_on": day, "position": 0}
+
+    photos = pd.DataFrame(
+        [
+            row(1, 10, "ann", "2026-01-01"),  # a test observation
+            row(2, 20, "ann", "2026-01-01"),  # same observer and day as the test observation
+            row(3, 30, "bo", "2020-01-01"),  # SnakeCLEF has it
+            row(4, 40, "cy", "2020-01-01"),  # already chosen
+            row(5, 50, "di", "2020-01-01"),  # new
+        ]
+    )
+    new = more.extra_photos(photos, used_obs={3}, used_photos={40}, test_obs={1}, budget=10)
+    assert new["photo_id"].tolist() == [50]
+    assert more.extra_photos(photos, set(), set(), set(), budget=0).empty
+
+
+def test_fetch_pool_reads_past_one_page(monkeypatch):
+    monkeypatch.setattr(topup.time, "sleep", lambda s: None)
+    asked = []
+
+    class Paged:
+        def get(self, url, params=None, timeout=None):
+            asked.append((params["offset"], params["limit"]))
+            answer = {"count": 500, "results": [{}] * min(params["limit"], 500 - params["offset"]),
+                      "endOfRecords": params["offset"] + params["limit"] >= 500}
+            return type("Response", (), {"raise_for_status": lambda self: None, "json": lambda self: answer})()
+
+    assert len(topup.fetch_pool(Paged(), ["A b"], topup.Window("x", "*", 1000, 4))["results"]) == 500
+    assert asked == [(0, 300), (300, 300)]
+    asked.clear()
+    assert len(topup.fetch_pool(Paged(), ["A b"], topup.Window("x", "*", 400, 4))["results"]) == 400
+    assert asked == [(0, 300), (300, 100)]
 
 
 def test_photo_url_only_builds_open_data_links():

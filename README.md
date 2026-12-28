@@ -11,31 +11,36 @@ Design, datasets and milestones: [PLAN.md](PLAN.md).
 |---|---|
 | M0 Setup | Done: virtual environment, dependencies, package, tests |
 | M1 Data | Done: training metadata from the Kaggle mirror, cleaned and split; species table with venom flags; country priors; a small local photo sample; an iNaturalist top-up for every species (235,262 photos) and a fresh test set (16,665 photos), as lists of photos; EDA notebook. The full photo set stays on Kaggle, where training runs |
-| M2 Baseline + app | Done on a laptop GPU: the app runs with a linear head trained on the iNaturalist top-up photos, scored on the whole fresh test set (below). Not done: training that also uses the SnakeCLEF photos, and validation-split scores (both need the Kaggle setup below) |
+| M2 Baseline + app | Done: the app runs with a linear head trained on Kaggle on the SnakeCLEF and iNaturalist top-up photos, scored on the fresh test set (below) and the validation split |
 
 ## Baseline results so far
 
 BioCLIP 2 on the whole fresh test set (December 2026): 16,665 photos of 9,643 snakes observed from July 2025,
-covering 1,468 species. **Zero-shot** has nothing trained. **Linear head** was trained on 235,203 iNaturalist top-up
-photos, with no SnakeCLEF photos.
+covering 1,468 species. **Zero-shot** has nothing trained. **Linear head** was trained on 369,802 photos: 134,565
+from SnakeCLEF and 235,237 iNaturalist top-up photos.
 
 | | Zero-shot, country unknown | Zero-shot, country given | Linear head, country unknown | Linear head, country given |
 |---|---|---|---|---|
 | Right species first | 39 % | 57 % | 64 % | 75 % |
 | Right species in the top 5 | 67 % | 85 % | 85 % | 93 % |
-| Macro-F1 | 0.29 | 0.47 | 0.57 | 0.68 |
-| Venomous snake named first as a harmless species | 15 % | 10 % | 11 % | 7 % |
-| **Venomous snake with no warning** | 8 % | 3 % | 7 % | **3 %** (81 of 2,868) |
+| Macro-F1 | 0.29 | 0.47 | 0.58 | 0.69 |
+| Venomous snake named first as a harmless species | 15 % | 10 % | 10 % | 7 % |
+| **Venomous snake with no warning** | 8 % | 3 % | 6 % | **3 %** (82 of 2,868) |
 | Harmless snake with a warning | 16 % | 19 % | 8 % | 9 % |
 
 - **Not safe to rely on:** even with the country, 1 venomous snake in 35 got no warning (1 in 15 without it).
 - The accuracy figures are good to about ±1 point.
+- Adding the SnakeCLEF photos to the iNaturalist ones (57 % more) raised these figures by about 1 point at most.
+- On the SnakeCLEF validation split (8,565 snakes, country given) the head puts the right species first 80 % of the
+  time, and 3 % of venomous snakes get no warning.
 - Training and test photos both come from iNaturalist and share no observation. Other photos may score lower.
 - The test set takes at most 10 observations per species, so rare species weigh far more here than among the
   snakes people actually photograph.
 - "Country given" is the country recorded on iNaturalist. The venom flags are still provisional.
 
-To repeat it (about 3.5 hours with an RTX 5050 laptop GPU, and more than 10 GB of disk):
+The current head comes from `notebooks/02_kaggle_baseline.ipynb` (below). The commands here repeat the iNaturalist-only
+version on a laptop (about 3.5 hours with an RTX 5050 laptop GPU, and more than 10 GB of disk). **They overwrite
+`models\linear_head.npz`**, so keep a copy first:
 
 ```powershell
 .\.venv\Scripts\python -m snakeid.data.fetch_photos data\processed\fresh_test.parquet data\images\fresh_test
@@ -223,7 +228,7 @@ Training uses Kaggle's free GPUs, so it needs a Kaggle account. None of this is 
      test set.
 
    Save it with *Save Version*, then download `linear_head.npz` into `models/` so the app uses it. The notebook has
-   not been run on Kaggle yet. I expect one to two GPU hours, which is also untested.
+   run on Kaggle once, taking about 2.5 hours on two T4 GPUs.
 5. **For fine-tuning (M3)** the photos themselves must be kept between sessions. The 20 GB output limit is enough,
    but saving 252,000 loose files may not work; pack them into archives if it fails.
 6. **GPU time is limited** per week and per session; Kaggle shows what's left.
@@ -243,6 +248,7 @@ src/snakeid/
   data/priors.py      country priors
   data/build.py       runs the whole data pipeline
   data/topup.py       iNaturalist top-up and fresh test set: chooses the photos (through GBIF), cached
+  data/more.py        lists up to 1,000 training photos a species, beyond the top-up (not used by the current head)
   data/fetch_photos.py  downloads and shrinks the chosen photos (run on Kaggle)
   labels.py           the predicted species: same-species classes merged, their text prompts
   bioclip.py          BioCLIP 2, loaded from models/
